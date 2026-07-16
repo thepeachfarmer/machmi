@@ -1,0 +1,204 @@
+/* MACHMI — Seedsware/DMC EMG8 (sold as AutomationDirect C-more CM5-T7W), i.MX6ULL.
+ *
+ * Peripheral overlay on NXP's mainline i.MX6ULL EVK device tree. The EVK dts
+ * already wires lcdif + pwm backlight + the display OF-graph + the tsc pinmux, so
+ * we only OVERRIDE what differs on this board — never duplicate (duplicates caused
+ * dependency cycles + PWM-EBUSY + spi pin clashes during bring-up).
+ *
+ * What this board needs vs. the EVK:
+ *   - NAND (gpmi) 8-bit BCH/512 ECC (the mainline gpmi driver must also be patched
+ *     to force 8-bit — it ignores nand-ecc-strength; see linux/build-rootfs.sh)
+ *   - Display: swap the EVK's 4.3" innolux,at043tn24 -> the real 7" WVGA
+ *     innolux,at070tn92 (800x480 @ 33.3 MHz, 154x86 mm, RGB888)
+ *   - Display power: a fixed regulator on GPIO5_IO08 (active-high) is the fix for
+ *     the classic "white screen, backlight on, LCDIF running" symptom — the panel
+ *     power/enable rail simply wasn't asserted. disp/enable is GPIO5_IO09.
+ *   - Touch: enable the SoC's built-in resistive TSC (uses ADC2)
+ *   - Ethernet: fec1 RMII, single PHY @ MDIO addr 0 (TI DP83825 -> generic c22),
+ *     reset ACTIVE-LOW on GPIO2_IO12, SoC-driven 50 MHz RMII ref clock. fec2 off.
+ *   - Buzzer: PWM2 on the UART3_RTS_B pad (GPIO1_IO09) — from the stock firmware's
+ *     own device tree; the EVK leaves pwm2 disabled, which is why it's silent.
+ *   - SD: GPIO1_IO09 is ALSO in the EVK's usdhc1 pin group, so enabling the buzzer
+ *     knocks the SD offline. usdhc1 gets a pin group WITHOUT that pad + non-removable.
+ *
+ * Compile:  see linux/build-rootfs.sh (or the DTB-only recipe in the README).
+ * Deploy:   copy the resulting .dtb onto the SD FAT AS imx6ull-14x14-evk.dtb
+ *           (that's the name U-Boot's bootcmd fatloads).
+ */
+#include "imx6ull-14x14-evk.dts"
+
+/* ---------- NAND (gpmi) — 8-bit BCH ECC; usdhc2 shares its pads ---------- */
+&gpmi {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_gpmi_nand>;
+	nand-on-flash-bbt;
+	fsl,no-blockmark-swap;
+	status = "okay";
+	nand@0 { reg = <0>; nand-ecc-mode = "hw"; nand-ecc-strength = <8>; nand-ecc-step-size = <512>; };
+};
+&usdhc2 { status = "disabled"; };
+
+/* ---------- Ethernet: fec1 RMII, single PHY @ addr 0, reset GPIO2_IO12 ------
+ * The SoC generates the 50 MHz RMII ref clock and drives it OUT to the PHY. The
+ * mainline clk init leaves ENET1_REF_SEL unset (GPR1 ENET1_TX_CLK_DIR=0 => no
+ * clock out => the DP83825 is dead on MDIO). Selecting the ENET1_REF_125M mux
+ * parent is the only one that sets TX_CLK_DIR; despite the name it's the gated
+ * 50 MHz enet1_ref. Reuse the EVK's pinctrl_enet1 (RMII data + REF_CLK1) verbatim
+ * and add MDIO + reset groups. PHY reset is ACTIVE-LOW (verified live: released
+ * HIGH, the DP83825 answers at MDIO addr 0 and links 100/Full).
+ */
+&fec1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_enet1 &pinctrl_enet1_mdio &pinctrl_enet_rst>;
+	assigned-clocks = <&clks IMX6UL_CLK_ENET1_REF_SEL>;
+	assigned-clock-parents = <&clks IMX6UL_CLK_ENET1_REF_125M>;
+	phy-mode = "rmii";
+	phy-handle = <&ethphy_panel>;
+	phy-reset-gpios = <&gpio2 12 GPIO_ACTIVE_LOW>;
+	phy-reset-duration = <100>;
+	status = "okay";
+
+	mdio {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		ethphy_panel: ethernet-phy@0 {
+			compatible = "ethernet-phy-ieee802.3-c22";
+			reg = <0>;
+			clocks = <&clks IMX6UL_CLK_ENET_REF>;   /* SoC-driven RMII ref clk */
+			clock-names = "rmii-ref";
+		};
+	};
+};
+&fec2 { status = "disabled"; };
+
+/* ---------- Display: 7" Innolux AT070TN92 ----------
+ * The EVK already has &lcdif okay, backlight on pwm1, and the lcdif->panel_in->
+ * display_out OF-graph. panel-simple has this panel's mode + RGB888 bus format
+ * built in, so a compatible swap + the power rail is all that's needed.
+ */
+/ {
+	/* Free the SNVS pads: the EVK's 'spi-4' spi-gpio bus (a 74hc595 LED shift
+	 * register) muxes TAMPER8 — not present here, so disable it */
+	spi-4 { status = "disabled"; };
+
+	/* LCD POWER 3.3V rail, enable = GPIO5_IO08 active-high (the white-screen fix) */
+	reg_lcd_power: regulator-lcd-power {
+		compatible = "regulator-fixed";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_lcd_ctrl_snvs>;
+		regulator-name = "LCD_POWER";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio5 8 0>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	panel {
+		compatible = "innolux,at070tn92";
+		power-supply = <&reg_lcd_power>;   /* the white-screen fix */
+		enable-gpios = <&gpio5 9 0>;       /* disp/enable GPIO5_IO09 */
+	};
+};
+
+&iomuxc_snvs {
+	/* NOTE: on i.MX6ULL the SNVS pads (TAMPER*/BOOT_MODE*) mux via iomuxc_snvs,
+	 * using the MX6ULL_PAD_SNVS_* macros — NOT the regular iomuxc. */
+	pinctrl_lcd_ctrl_snvs: lcdctrlsnvsgrp {
+		fsl,pins = <
+			MX6ULL_PAD_SNVS_TAMPER8__GPIO5_IO08  0x79   /* LCD power enable */
+			MX6ULL_PAD_SNVS_TAMPER9__GPIO5_IO09  0x79   /* LCD disp/enable */
+		>;
+	};
+};
+
+/* ---------- Touch: enable the resistive TSC (uses ADC2) ---------- */
+&tsc {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_tsc>;
+	reg = <0x02040000 0x4000>, <0x0219c000 0x4000>;   /* tsc + ADC2 */
+	clocks = <&clks 0x64>, <&clks 0x7c>;              /* IMX6UL_CLK_TSC, _ADC2 */
+	clock-names = "tsc", "adc";
+	xnur-gpio = <&gpio1 3 GPIO_ACTIVE_LOW>;
+	measure-delay-time = <0xffff>;
+	pre-charge-time = <0xfff>;
+	touchscreen-average-samples = <4>;
+	status = "okay";
+};
+
+/* ---------- Buzzer: PWM2 on GPIO1_IO09 (from the stock firmware's device tree) ---- */
+&pwm2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_pwm2>;
+	status = "okay";
+};
+
+/* GPIO1_IO09 is the buzzer here but also lives in the EVK's usdhc1 pin group — so
+ * enabling pwm2 blocks the SD pinctrl and the mmc controller bails (no mmcblk0).
+ * Give usdhc1 a pin group WITHOUT that pad, and treat the (captive) SD as fixed. */
+&usdhc1 {
+	pinctrl-0 = <&pinctrl_usdhc1_nobuzz>;
+	non-removable;
+	/delete-property/ cd-gpios;
+};
+
+/* ---------- pin-mux: buzzer + SD-minus-buzzer + NAND + ethernet MDIO/reset ----- */
+&iomuxc {
+	/* buzzer PWM2 out — raw pinmux (pad GPIO1_IO09, ALT0, mux 0x80 / conf 0x30c) */
+	pinctrl_pwm2: pwm2grp {
+		fsl,pins = <
+			0x0080 0x030c 0x0000 0x0 0x0 0x0001b090
+		>;
+	};
+
+	/* usdhc1 default pins WITHOUT GPIO1_IO09 (0x80 — that's the buzzer on this board) */
+	pinctrl_usdhc1_nobuzz: usdhc1nobuzzgrp {
+		fsl,pins = <
+			0x1bc 0x448 0x00 0x00 0x00 0x17059
+			0x1c0 0x44c 0x00 0x00 0x00 0x10059
+			0x1c4 0x450 0x00 0x00 0x00 0x17059
+			0x1c8 0x454 0x00 0x00 0x00 0x17059
+			0x1cc 0x458 0x00 0x00 0x00 0x17059
+			0x1d0 0x45c 0x00 0x00 0x00 0x17059
+			0x90  0x31c 0x00 0x05 0x00 0x17059
+			0x70  0x2fc 0x00 0x04 0x00 0x17059
+		>;
+	};
+
+	/* ENET1 MDC/MDIO on GPIO1_IO07/06 (mux mode 0) */
+	pinctrl_enet1_mdio: enet1mdiogrp {
+		fsl,pins = <
+			MX6UL_PAD_GPIO1_IO06__ENET1_MDIO	0x1b0b0
+			MX6UL_PAD_GPIO1_IO07__ENET1_MDC		0x1b0b0
+		>;
+	};
+
+	/* PHY reset on the (unused, fec2-off) ENET2_TX_DATA1 pad as GPIO2_IO12 */
+	pinctrl_enet_rst: enetrstgrp {
+		fsl,pins = <
+			MX6UL_PAD_ENET2_TX_DATA1__GPIO2_IO12	0x1b0b0
+		>;
+	};
+
+	pinctrl_gpmi_nand: gpminandgrp {
+		fsl,pins = <
+			MX6UL_PAD_NAND_CLE__RAWNAND_CLE         0xb0b1
+			MX6UL_PAD_NAND_ALE__RAWNAND_ALE         0xb0b1
+			MX6UL_PAD_NAND_WP_B__RAWNAND_WP_B       0xb0b1
+			MX6UL_PAD_NAND_READY_B__RAWNAND_READY_B 0xb000
+			MX6UL_PAD_NAND_CE0_B__RAWNAND_CE0_B     0xb0b1
+			MX6UL_PAD_NAND_RE_B__RAWNAND_RE_B       0xb0b1
+			MX6UL_PAD_NAND_WE_B__RAWNAND_WE_B       0xb0b1
+			MX6UL_PAD_NAND_DATA00__RAWNAND_DATA00   0xb0b1
+			MX6UL_PAD_NAND_DATA01__RAWNAND_DATA01   0xb0b1
+			MX6UL_PAD_NAND_DATA02__RAWNAND_DATA02   0xb0b1
+			MX6UL_PAD_NAND_DATA03__RAWNAND_DATA03   0xb0b1
+			MX6UL_PAD_NAND_DATA04__RAWNAND_DATA04   0xb0b1
+			MX6UL_PAD_NAND_DATA05__RAWNAND_DATA05   0xb0b1
+			MX6UL_PAD_NAND_DATA06__RAWNAND_DATA06   0xb0b1
+			MX6UL_PAD_NAND_DATA07__RAWNAND_DATA07   0xb0b1
+		>;
+	};
+};

@@ -1,0 +1,15 @@
+# build outputs / large binaries — rebuild from the scripts
+*.imx
+*.dtb
+zImage
+uRamdisk
+rootfs.cpio.gz
+*.img
+build/
+hmi-example/hmi
+hmi-example/lv_conf.h
+hmi-example/lvgl/
+# os cruft
+.DS_Store
+**/.DS_Store
+*.log
