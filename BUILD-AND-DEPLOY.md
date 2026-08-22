@@ -1,5 +1,7 @@
 # Building & deploying the HMI image — the whole workflow
 
+> **Canonical copy: `the private cmore repo's BUILD-AND-DEPLOY.md`.** This is a mirror — edit the canonical first.
+
 **The point:** anyone with the repo and Docker can build the HMI image and push it
 to any panel over the network. You are not tied to one build machine.
 
